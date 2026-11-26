@@ -164,6 +164,17 @@ class MultiModalEmbeddingInterface:
     def embedding(self, data, **kwargs):
         raise NotImplementedError
 
+    def prepare_batched_embedding(
+        self, data_list: List[Any], mm_types: List[MMUrlType]
+    ) -> Any:
+        """Optionally assemble CPU-only inputs before GPU capacity is available.
+
+        Must not submit GPU work. The scheduler owns the returned value until
+        forward finishes and passes it as ``prepared`` to batched_embedding.
+        None preserves the existing forward path for models without this hook.
+        """
+        return None
+
     @torch.inference_mode()
     def batched_embedding(
         self, data_list: List[Any], mm_types: List[MMUrlType], **kwargs

@@ -69,16 +69,80 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
 
     @torch.inference_mode()
     def embedding(self, data, **kwargs):
-        pixel_values = data[0].to(self._device).to(self._data_type)
-        grid_thw = data[1].to(self._device)
+        pixel_values = data[0]
+        if (
+            pixel_values.device.type == "cpu"
+            and torch.device(self._device).type == "cuda"
+        ):
+            pixel_values = pixel_values.pin_memory()
+        grid_thw = data[1].cpu()
+        prepared_pos_embed = self.visual.prepare_pos_embed_interpolation(grid_thw)
+        pixel_values = pixel_values.to(self._device, non_blocking=True).to(
+            self._data_type
+        )
         vision_output = self.visual(
-            pixel_values, grid_thw=grid_thw, return_dict=True, **kwargs
+            pixel_values,
+            grid_thw=grid_thw,
+            prepared_pos_embed=prepared_pos_embed,
+            return_dict=True,
+            **kwargs,
         )
         image_embeds = vision_output.pooler_output
         split_sizes = (grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
         image_embeds = torch.split(image_embeds, split_sizes)
-        pos_id = self.get_position_ids(grid_thw)[0]
+        pos_id = self.get_position_ids(grid_thw, device=self._device)[0]
         return image_embeds[0].to(self._data_type), pos_id
+
+    @torch.inference_mode()
+    def prepare_batched_embedding(self, data_list, mm_types):
+        if not all(mm_type == MMUrlType.IMAGE for mm_type in mm_types):
+            return None
+        # Direct callers may supply device tensors. Keep that legacy path in
+        # forward; the scheduler's preparation hook must never submit GPU work.
+        if not all(
+            data[0].device.type == "cpu" and data[1].device.type == "cpu"
+            for data in data_list
+        ):
+            return None
+        return self._prepare_image_batch(data_list)
+
+    @torch.inference_mode()
+    def _prepare_image_batch(self, data_list):
+        pixel_values_list = []
+        grid_thw_list = []
+        for data in data_list:
+            pixel_values_list.append(data[0])
+            grid_thw_list.append(data[1])
+        pin_input = (
+            all(t.device.type == "cpu" for t in pixel_values_list)
+            and torch.device(self._device).type == "cuda"
+        )
+        if (
+            pixel_values_list
+            and pin_input
+            and all(t.dtype == pixel_values_list[0].dtype for t in pixel_values_list)
+        ):
+            first = pixel_values_list[0]
+            host_pixels = torch.empty(
+                (sum(t.shape[0] for t in pixel_values_list), *first.shape[1:]),
+                dtype=first.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            # Fill pinned storage directly, avoiding a second CPU copy merely
+            # to pin an already-concatenated pageable tensor.
+            torch.cat(pixel_values_list, dim=0, out=host_pixels)
+        else:
+            host_pixels = torch.cat(pixel_values_list, dim=0)
+            if pin_input:
+                host_pixels = host_pixels.pin_memory()
+        # The pinned allocator tracks the copy's stream event before reusing
+        # host storage. Keep the dtype conversion on the device as before.
+        grid_thw = torch.concat(grid_thw_list, dim=0).cpu()
+        # H2D submission can wait behind output processing on this stream.
+        # Prepare CPU metadata first, while preceding GPU work can still run.
+        prepared_pos_embed = self.visual.prepare_pos_embed_interpolation(grid_thw)
+        return host_pixels, grid_thw, prepared_pos_embed
 
     @torch.inference_mode()
     def batched_embedding(
@@ -86,32 +150,37 @@ class Qwen3_5MoeImageEmbedding(Qwen3_VLImageEmbedding):
     ):
         if not all(mm_type == MMUrlType.IMAGE for mm_type in mm_types):
             return super().batched_embedding(data_list, mm_types, **kwargs)
+        prepared = kwargs.pop("prepared", None)
+        if prepared is None:
+            prepared = self._prepare_image_batch(data_list)
+        host_pixels, grid_thw, prepared_pos_embed = prepared
         res_list = []
-        pixel_values_list = []
-        grid_thw_list = []
-        for data, mm_type in zip(data_list, mm_types):
-            pixel_values_list.append(data[0])
-            grid_thw_list.append(data[1])
-        pixel_values = (
-            torch.concat(pixel_values_list, dim=0).to(self._device).to(self._data_type)
+        pixel_values = host_pixels.to(self._device, non_blocking=True).to(
+            self._data_type
         )
-        grid_thw = torch.concat(grid_thw_list, dim=0).to(self._device)
         vision_output = self.visual(
-            pixel_values, grid_thw=grid_thw, return_dict=True, **kwargs
+            pixel_values,
+            grid_thw=grid_thw,
+            prepared_pos_embed=prepared_pos_embed,
+            return_dict=True,
+            **kwargs,
         )
         image_embeds = vision_output.pooler_output
         split_sizes = (grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
         image_embeds = torch.split(image_embeds, split_sizes)
-        pos_id = self.get_position_ids(grid_thw)
+        pos_id = self.get_position_ids(grid_thw, device=self._device)
         for e, p in zip(image_embeds, pos_id):
             res_list.append((e.to(self._data_type), p))
         return res_list
 
-    def get_position_ids(self, grid_thw: torch.Tensor = None) -> torch.Tensor:
+    def get_position_ids(
+        self, grid_thw: torch.Tensor = None, device: Optional[torch.device] = None
+    ) -> torch.Tensor:
         spatial_merge_size = self.visual.spatial_merge_size
-        device = grid_thw.device
+        device = grid_thw.device if device is None else device
         dtype = torch.int32
 
+        grid_thw = grid_thw.cpu()
         t_all = grid_thw[:, 0].to(dtype)
         h_all = (grid_thw[:, 1] // spatial_merge_size).to(dtype)
         w_all = (grid_thw[:, 2] // spatial_merge_size).to(dtype)

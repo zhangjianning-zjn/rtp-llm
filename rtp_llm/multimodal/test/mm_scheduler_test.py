@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import weakref
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, List, Optional
 from unittest import TestCase, main, mock
 
@@ -221,6 +221,236 @@ def _submit_concurrently(
 
 
 class MMSchedulerTest(TestCase):
+    def test_event_query_failure_resolves_collected_request_and_stops_admission(self):
+        for batch_size in (1, 8):
+            with self.subTest(batch_size=batch_size):
+                sched = MMScheduler(
+                    _FakeMMPart(), batch_wait_ms=0, max_batch_size=batch_size
+                )
+                try:
+                    with mock.patch.object(
+                        sched,
+                        "_gpu_capacity_available",
+                        side_effect=RuntimeError("event query failed"),
+                    ):
+                        with self.assertRaisesRegex(
+                            MMSchedulerExecutionError, "event query failed"
+                        ):
+                            sched.submit_and_wait([_FakeWorkItem(timeout_ms=1000)])
+                    self.assertTrue(sched.close(timeout=1))
+                    with self.assertRaisesRegex(RuntimeError, "closed"):
+                        sched.submit_and_wait([_FakeWorkItem()])
+                finally:
+                    sched.close()
+
+    def test_cpu_preparation_runs_before_capacity_wait_and_close(self):
+        prepared_third = threading.Event()
+
+        class Preparing(_FakeMMPart):
+            def __init__(self):
+                super().__init__()
+                self.prepared = []
+
+            def prepare_batched_embedding(self, data_list, mm_types):
+                self.prepared.append(len(data_list))
+                if len(self.prepared) == 3:
+                    prepared_third.set()
+                return data_list
+
+            def batched_embedding(self, data_list, mm_types, **kwargs):
+                self.assert_prepared = kwargs["prepared"] is data_list or all(
+                    a is b for a, b in zip(kwargs["prepared"], data_list)
+                )
+                return super().batched_embedding(data_list, mm_types)
+
+        fake = Preparing()
+        sched = MMScheduler(fake, batch_wait_ms=0, max_batch_size=1)
+        event = mock.Mock(query=lambda: False)
+        try:
+            with mock.patch.object(
+                sched,
+                "_record_gpu_batch",
+                side_effect=lambda items: sched._gpu_batches.append([event]),
+            ):
+                sched.submit_and_wait([_FakeWorkItem()])
+                sched.submit_and_wait([_FakeWorkItem()])
+                with ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(sched.submit_and_wait, [_FakeWorkItem()])
+                    self.assertTrue(prepared_third.wait(2))
+                    self.assertEqual(fake.calls, [1, 1])
+                    self.assertEqual(len(sched._gpu_batches), 2)
+                    self.assertTrue(fake.assert_prepared)
+                    self.assertTrue(sched.close(timeout=1))
+                    with self.assertRaisesRegex(MMSchedulerExecutionError, "closed"):
+                        pending.result(timeout=2)
+        finally:
+            sched.close()
+
+    def test_cpu_preparation_failure_does_not_submit_gpu_work(self):
+        fake = _FakeMMPart()
+        fake.prepare_batched_embedding = mock.Mock(
+            side_effect=ValueError("prepare failed")
+        )
+        sched = MMScheduler(fake, batch_wait_ms=0, max_batch_size=1)
+        try:
+            with mock.patch.object(sched, "_record_gpu_batch") as record:
+                with self.assertRaisesRegex(
+                    MMSchedulerExecutionError, "prepare failed"
+                ):
+                    sched.submit_and_wait([_FakeWorkItem()])
+                self.assertEqual(fake.calls, [])
+                record.assert_not_called()
+                fake.prepare_batched_embedding = lambda *args: None
+                sched.submit_and_wait([_FakeWorkItem()])
+                self.assertEqual(fake.calls, [1])
+        finally:
+            sched.close()
+
+    def test_event_record_failure_stops_admission(self):
+        sched = MMScheduler(_FakeMMPart(), batch_wait_ms=0)
+        try:
+            with mock.patch(
+                "rtp_llm.multimodal.mm_scheduler._record_cuda_events",
+                side_effect=RuntimeError("event record failed"),
+            ):
+                with self.assertRaisesRegex(
+                    MMSchedulerExecutionError, "event record failed"
+                ):
+                    sched.submit_and_wait([_FakeWorkItem(timeout_ms=1000)])
+            self.assertTrue(sched.close(timeout=1))
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                sched.submit_and_wait([_FakeWorkItem()])
+        finally:
+            sched.close()
+
+    def test_failed_forward_still_records_submitted_gpu_work(self):
+        sched = MMScheduler(_FakeMMPart(), batch_wait_ms=0)
+        try:
+            with mock.patch.object(sched, "_record_gpu_batch") as record:
+                with self.assertRaisesRegex(MMSchedulerExecutionError, "poison"):
+                    sched.submit_and_wait(
+                        [_FakeWorkItem(preprocess_result=torch.tensor([-1.0]))]
+                    )
+                record.assert_called_once()
+        finally:
+            sched.close()
+
+    def test_failed_forward_without_outputs_records_device_stream(self):
+        sched = MMScheduler(_FakeMMPart(), batch_wait_ms=0)
+        sched.close()
+        sched._device = "cuda:0"
+        event = mock.Mock()
+        stream = mock.Mock()
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+            "torch.cuda.Event", return_value=event
+        ), mock.patch("torch.cuda.current_stream", return_value=stream):
+            sched._record_gpu_batch([_FakeWorkItem()])
+        event.record.assert_called_once_with(stream)
+        self.assertEqual(sched._gpu_batches, [[event]])
+
+    def test_collects_arrivals_while_gpu_is_full(self):
+        fake = _FakeMMPart()
+        sched = MMScheduler(fake, batch_wait_ms=10, max_batch_size=8)
+        finished = threading.Event()
+        collected = threading.Event()
+        event = mock.Mock(query=finished.is_set)
+        original_get = sched._waiting.get
+
+        def get(*args, **kwargs):
+            chunk = original_get(*args, **kwargs)
+            if len(sched._gpu_batches) == 2:
+                collected.set()
+            return chunk
+
+        try:
+            with mock.patch.object(
+                sched,
+                "_record_gpu_batch",
+                side_effect=lambda items: sched._gpu_batches.append([event]),
+            ), mock.patch.object(sched._waiting, "get", side_effect=get):
+                sched.submit_and_wait([_FakeWorkItem()])
+                sched.submit_and_wait([_FakeWorkItem()])
+                with ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(sched.submit_and_wait, [_FakeWorkItem()])
+                    try:
+                        self.assertTrue(collected.wait(2))
+                        self.assertEqual(sched._waiting.qsize(), 0)
+                        # This arrival is later than the oldest batching deadline.
+                        # It can still join because the GPU has no free slot.
+                        time.sleep(0.03)
+                        collected.clear()
+                        second = pool.submit(sched.submit_and_wait, [_FakeWorkItem()])
+                        self.assertTrue(collected.wait(2))
+                        self.assertEqual(fake.calls, [1, 1])
+                        self.assertEqual(len(sched._gpu_batches), 2)
+                    finally:
+                        finished.set()
+                    first.result(timeout=2)
+                    second.result(timeout=2)
+                self.assertEqual(fake.calls, [1, 1, 2])
+        finally:
+            finished.set()
+            sched.close()
+
+    def test_close_interrupts_gpu_backpressure_and_rejects_collected_request(self):
+        fake = _FakeMMPart()
+        sched = MMScheduler(fake, batch_wait_ms=0, max_batch_size=1)
+        blocked = threading.Event()
+        event = mock.Mock(query=lambda: False)
+        original_wait = sched._wait_for_gpu_capacity
+
+        def wait():
+            if len(sched._gpu_batches) == 2:
+                blocked.set()
+            return original_wait()
+
+        try:
+            with mock.patch.object(
+                sched,
+                "_record_gpu_batch",
+                side_effect=lambda items: sched._gpu_batches.append([event]),
+            ), mock.patch.object(sched, "_wait_for_gpu_capacity", side_effect=wait):
+                sched.submit_and_wait([_FakeWorkItem()])
+                sched.submit_and_wait([_FakeWorkItem()])
+                with ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(sched.submit_and_wait, [_FakeWorkItem()])
+                    self.assertTrue(blocked.wait(2))
+                    self.assertTrue(sched.close(timeout=1))
+                    with self.assertRaisesRegex(MMSchedulerExecutionError, "closed"):
+                        pending.result(timeout=2)
+                self.assertEqual(fake.calls, [1, 1])
+        finally:
+            sched.close()
+
+    def test_oldest_enqueue_deadline_drains_ready_work_without_new_window(self):
+        from rtp_llm.multimodal.mm_scheduler import _EmbeddingRequest
+
+        sched = MMScheduler(_FakeMMPart(), batch_wait_ms=5000, max_batch_size=8)
+        sched.close()
+        sched._stopped.clear()
+        requests = [_EmbeddingRequest([_FakeWorkItem()]) for _ in range(2)]
+        for request in requests:
+            sched._build_chunks(request)
+            sched._enqueue_chunk(request.chunks[0])
+            request.chunks[0].enqueued_at -= 10
+        original_get = sched._waiting.get
+        calls = []
+
+        def get(*args, **kwargs):
+            calls.append((args, kwargs))
+            # Only the initial get may block; all ready work must then be drained.
+            if len(calls) > 1:
+                self.assertFalse(kwargs.get("block", args[0] if args else True))
+            return original_get(*args, **kwargs)
+
+        try:
+            with mock.patch.object(sched._waiting, "get", side_effect=get):
+                batch = sched._collect_batch()
+            self.assertEqual([chunk.request for chunk in batch], requests)
+        finally:
+            sched._stopped.set()
+            sched._reject_batch([request.chunks[0] for request in requests])
+
     def test_queue_metrics_report_depth_and_wait(self):
         """Queue gauges expose backlog depth and time before a forward starts."""
         release_forward = threading.Event()

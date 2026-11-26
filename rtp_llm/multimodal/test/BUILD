@@ -7,6 +7,14 @@ filegroup(
 )
 
 py_test(
+    name = "mm_output_stream_test",
+    srcs = ["mm_output_stream_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
     name = "multimodal_image_load_test",
     srcs = [
         "multimodal_image_load_test.py",

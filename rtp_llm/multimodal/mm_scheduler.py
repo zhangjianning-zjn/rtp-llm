@@ -18,10 +18,12 @@ import torch.profiler
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
+from rtp_llm.multimodal.mm_embedding_cache import _record_cuda_events
 from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MMWorkEstimate,
     MultiModalEmbeddingInterface,
 )
+from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 from rtp_llm.utils.time_util import Timer, current_time_ms
 
 if TYPE_CHECKING:
@@ -82,6 +84,7 @@ class MMSchedulerRequestTooLargeError(MMSchedulerError, ValueError):
 def _run_embedding(
     mm_part: MultiModalEmbeddingInterface,
     items: List[MMWorkItem],
+    prepared=None,
 ) -> None:
     """Run one GPU forward over `items` and write results back.
 
@@ -93,7 +96,8 @@ def _run_embedding(
 
     with Timer() as route_timer:
         with torch.profiler.record_function("batched_embedding"):
-            batch_outputs = mm_part.batched_embedding(data_list, type_list)
+            kwargs = {} if prepared is None else {"prepared": prepared}
+            batch_outputs = mm_part.batched_embedding(data_list, type_list, **kwargs)
     # Forward-only latency, sampled per merged batch -> its own metric. The
     # historical per-request (wait + forward) latency stays on
     # VIT_EMBEDDING_RT_METRIC, reported in submit_and_wait.
@@ -252,6 +256,10 @@ class MMScheduler:
         # compute is actually captured (torch.profiler doesn't span threads). None
         # -> no profiling. Attribution is per forward/batch.
         self._forward_profiler = forward_profiler
+        # Keep one executing GPU batch and at most one queued batch. Without
+        # this bound, asynchronous forward submission drains ready requests into
+        # small GPU batches instead of letting them accumulate for batching.
+        self._gpu_batches: List[List[torch.cuda.Event]] = []
 
         # Bounded so a stalled forward can't let cancelled/waiting requests (and
         # the preprocessed tensors they pin) grow without limit; over capacity,
@@ -731,6 +739,63 @@ class MMScheduler:
             # timed out on a long forward and close() already returned.
             self._fail_all_queued()
 
+    def _gpu_capacity_available(self) -> bool:
+        # Query only the oldest submission. Events on each producer stream order
+        # its work; completed groups can be released without synchronizing the CPU.
+        try:
+            with torch.profiler.record_function("scheduler.capacity.query"):
+                while self._gpu_batches:
+                    with cuda_graph_gate.operation():
+                        complete = all(event.query() for event in self._gpu_batches[0])
+                    if not complete:
+                        break
+                    self._gpu_batches.pop(0)
+            return len(self._gpu_batches) < 2
+        except Exception:
+            with self._lock:
+                self._stopped.set()
+            raise
+
+    def _wait_for_gpu_capacity(self) -> bool:
+        try:
+            while True:
+                # A claimed batch is already in flight for close(). Let it run
+                # if capacity is available, but never wait for capacity after
+                # shutdown: reject that prepared batch and resolve its callers.
+                if self._gpu_capacity_available():
+                    return True
+                if self._stopped.is_set():
+                    return False
+                with torch.profiler.record_function("scheduler.capacity.sleep"):
+                    self._stopped.wait(0.001)
+        except Exception:
+            with self._lock:
+                self._stopped.set()
+            raise
+
+    def _record_gpu_batch(self, items: List[MMWorkItem]) -> None:
+        try:
+            events = _record_cuda_events([wi.embedding_result for wi in items])
+            if (
+                not events
+                and self._device is not None
+                and torch.device(self._device).type == "cuda"
+                and torch.cuda.is_available()
+            ):
+                # No output tensors may exist when the model raises after launch.
+                with cuda_graph_gate.operation():
+                    event = torch.cuda.Event()
+                    event.record(torch.cuda.current_stream(self._device))
+                    events.append(event)
+            if events:
+                self._gpu_batches.append(events)
+        except Exception:
+            # If completion cannot be recorded, further submissions cannot be
+            # bounded safely. Stop admission before resolving this batch's error.
+            with self._lock:
+                self._stopped.set()
+            raise
+
     def _fail_all_queued(self) -> None:
         """Fail every request still queued (not yet started) with the close cause.
 
@@ -783,39 +848,79 @@ class MMScheduler:
         n_images = first.n_images
         batch_work = first.work_estimate
 
-        deadline = time.monotonic() + self._batch_wait_ms / 1000.0
+        # Queue time already consumed the oldest request's batching allowance.
+        # Drain ready arrivals even after this deadline, but never start another
+        # batching window when GPU capacity becomes available.
+        oldest = first.enqueued_at
+        if oldest is None:
+            oldest = time.monotonic()
+        deadline = oldest + self._batch_wait_ms / 1000.0
 
-        while len(batch) < self._max_batch_size and n_images < self._max_batch_images:
-            if self._stopped.is_set():
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                chunk = self._waiting.get(timeout=min(remaining, _STOP_POLL_INTERVAL_S))
-            except queue.Empty:
-                continue
-            self._report_queue_depth()
-            if chunk.request.cancelled.is_set():
-                chunk.request.chunks = []
-                chunk.request.work_items = []
-                continue  # caller already timed out; don't spend budget on it
-
-            image_overflow = n_images + chunk.n_images > self._max_batch_images
-            work_overflow = self._would_exceed_work_budget(
-                batch_work, chunk.work_estimate
-            )
-            if image_overflow or work_overflow:
-                self._pending = chunk
+        try:
+            while (
+                len(batch) < self._max_batch_size and n_images < self._max_batch_images
+            ):
+                if self._stopped.is_set():
+                    break
+                available = self._gpu_capacity_available()
+                remaining = deadline - time.monotonic()
+                try:
+                    chunk = self._waiting.get_nowait()
+                except queue.Empty:
+                    if available and remaining <= 0:
+                        break
+                    # Capacity pressure is useful collection time: let arrivals join
+                    # the assembled batch instead of leaving it frozen behind a wait.
+                    timeout = (
+                        min(remaining, _STOP_POLL_INTERVAL_S) if available else 0.001
+                    )
+                    label = (
+                        "scheduler.batching.sleep"
+                        if available
+                        else "scheduler.capacity.collect_sleep"
+                    )
+                    try:
+                        with torch.profiler.record_function(label):
+                            chunk = self._waiting.get(timeout=timeout)
+                    except queue.Empty:
+                        continue
                 self._report_queue_depth()
-                break
-            batch.append(chunk)
-            n_images += chunk.n_images
-            if batch_work is None or chunk.work_estimate is None:
-                batch_work = None
-            else:
-                batch_work = batch_work + chunk.work_estimate
+                if chunk.request.cancelled.is_set():
+                    chunk.request.chunks = []
+                    chunk.request.work_items = []
+                    continue
 
+                image_overflow = n_images + chunk.n_images > self._max_batch_images
+                work_overflow = self._would_exceed_work_budget(
+                    batch_work, chunk.work_estimate
+                )
+                if image_overflow or work_overflow:
+                    self._pending = chunk
+                    self._report_queue_depth()
+                    break
+                batch.append(chunk)
+                n_images += chunk.n_images
+                if batch_work is None or chunk.work_estimate is None:
+                    batch_work = None
+                else:
+                    batch_work = batch_work + chunk.work_estimate
+
+            # A full/limited batch is ready for CPU preparation even while the
+            # GPU is busy. _execute_batch checks capacity immediately before GPU
+            # submission, after the optional CPU-only model preparation hook.
+        except Exception as error:
+            # The executor has not received this collected batch yet. Resolve
+            # its callers here if an event query/collection fails, then stop
+            # admission so finally can drain the rest without a producer race.
+            with self._lock:
+                self._stopped.set()
+            source_type, source_message, is_oom = self._failure_details(error)
+            for chunk in batch:
+                try:
+                    self._fail(chunk.request, source_type, source_message, is_oom)
+                except InvalidStateError:
+                    pass
+            raise
         return batch
 
     def _claim_batch(
@@ -865,14 +970,34 @@ class MMScheduler:
             if self._forward_profiler is not None
             else nullcontext()
         )
+        prepared = None
         try:
+            prepare = getattr(self._mm_part, "prepare_batched_embedding", None)
+            if prepare is not None:
+                with torch.profiler.record_function("scheduler.prepare_batch"):
+                    prepared = prepare(
+                        [wi.preprocess_result for wi in items],
+                        [wi.mm_type for wi in items],
+                    )
+            if not self._wait_for_gpu_capacity():
+                self._reject_batch(batch)
+                return
+            if all(chunk.request.cancelled.is_set() for chunk in batch):
+                for chunk in batch:
+                    self._complete_chunk(chunk)
+                return
             # Annotate the trace with the batch size so a merged forward is
             # attributable (the profiler unit is per-forward/batch, not per-request).
             with profiler_cm:
                 with torch.profiler.record_function(
                     f"mm_forward(batch_size={batch_size})"
                 ):
-                    _run_embedding(self._mm_part, items)
+                    try:
+                        _run_embedding(self._mm_part, items, prepared)
+                    finally:
+                        # A failed forward can still have queued GPU kernels.
+                        # Count that work before failing/releasing its callers.
+                        self._record_gpu_batch(items)
         except Exception as e:
             source_type, source_message, is_oom = self._failure_details(e)
             logging.error(
@@ -887,6 +1012,7 @@ class MMScheduler:
             self._clear_exception_references(e)
             e = None
             items.clear()
+            prepared = None
             profiler_cm = None
             if is_oom:
                 gc.collect()

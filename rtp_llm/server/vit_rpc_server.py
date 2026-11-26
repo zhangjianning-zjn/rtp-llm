@@ -4,6 +4,7 @@ import time
 from concurrent import futures
 
 import grpc
+import torch
 
 from rtp_llm.config.exceptions import (
     ExceptionCategory,
@@ -29,6 +30,10 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
 from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.mm_error_messages import format_mm_rpc_error
+from rtp_llm.multimodal.mm_output_stream import (
+    multimodal_output_stream,
+    multimodal_result_consumer,
+)
 from rtp_llm.multimodal.mm_process_engine import MMEmbeddingRes, MMProcessEngine
 from rtp_llm.multimodal.mm_scheduler import (
     MMSchedulerOverloadError,
@@ -138,7 +143,20 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
         local_device_id: int = 0,
     ):
         self.engine = mm_process_engine
+        device = getattr(mm_process_engine, "device", None)
+        self._output_device = (
+            device
+            if isinstance(device, (str, torch.device))
+            else f"cuda:{local_device_id}"
+        )
         self._transport = create_mm_output_transport(transport_config, local_device_id)
+
+    def _transfer_result(self, multimodal_inputs, res):
+        tensors = [*res.embeddings, *(res.position_ids or []), *(res.extra_input or [])]
+        with multimodal_output_stream(tensors):
+            output_pb = self._transport.transfer(multimodal_inputs, res)
+            add_multimodal_feature_hashes(output_pb, res.embeddings, res.feature_hashes)
+            return output_pb
 
     def _register_rpc_completion(self, context):
         rpc_done = threading.Event()
@@ -342,20 +360,21 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
                     user_id=headers.get("x-dashscope-uid", ""),
                     service_name=headers.get("x-dashscope-service", ""),
                 )
+                output_pb = self._transfer_result(multimodal_inputs, res)
             else:
                 converted_inputs = trans_mm_input(multimodal_inputs)
                 cancellation_event = self._register_rpc_completion(context)
-                results = self.engine.get_embedding_result(
-                    converted_inputs,
-                    timeout_ms=_rpc_timeout_ms(context, 120000),
-                    request_id=multimodal_inputs.request_id,
-                    cancellation_event=cancellation_event,
-                    user_id=headers.get("x-dashscope-uid", ""),
-                    service_name=headers.get("x-dashscope-service", ""),
-                )
-                res = merge_embedding_results(results)
-            output_pb = self._transport.transfer(multimodal_inputs, res)
-            add_multimodal_feature_hashes(output_pb, res.embeddings, res.feature_hashes)
+                with multimodal_result_consumer(self._output_device):
+                    results = self.engine.get_embedding_result(
+                        converted_inputs,
+                        timeout_ms=_rpc_timeout_ms(context, 120000),
+                        request_id=multimodal_inputs.request_id,
+                        cancellation_event=cancellation_event,
+                        user_id=headers.get("x-dashscope-uid", ""),
+                        service_name=headers.get("x-dashscope-service", ""),
+                    )
+                    res = merge_embedding_results(results)
+                    output_pb = self._transfer_result(multimodal_inputs, res)
             kmonitor.report(
                 GaugeMetrics.VIT_RPC_SERVER_HANDLER_RT_US_METRIC,
                 _now_us() - start_us,

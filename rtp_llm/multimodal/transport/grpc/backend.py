@@ -4,11 +4,9 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     MultimodalInputsPB,
     MultimodalOutputPB,
 )
-from rtp_llm.multimodal.transport.base import (
-    MMOutputResult,
-    MMTerminalBackend,
-)
+from rtp_llm.multimodal.mm_output_stream import multimodal_output_stream
 from rtp_llm.multimodal.mm_process_engine import MMEmbeddingRes
+from rtp_llm.multimodal.transport.base import MMOutputResult, MMTerminalBackend
 from rtp_llm.utils.grpc_util import trans_from_tensor
 
 TRANSPORT_BYTES = "bytes"
@@ -45,7 +43,15 @@ class GrpcInlineOutputBackend(MMTerminalBackend):
     def _build_receipt(self, res: MMEmbeddingRes) -> MultimodalOutputPB:
         if not res.embeddings:
             return MultimodalOutputPB()
+        tensors = [
+            *res.embeddings,
+            *(res.position_ids or []),
+            *(res.extra_input or []),
+        ]
+        with multimodal_output_stream(tensors):
+            return self._build_receipt_on_stream(res)
 
+    def _build_receipt_on_stream(self, res: MMEmbeddingRes) -> MultimodalOutputPB:
         contain_pos = (res.position_ids is not None) and (len(res.position_ids) > 0)
         contain_extra_input = (res.extra_input is not None) and (
             len(res.extra_input) > 0

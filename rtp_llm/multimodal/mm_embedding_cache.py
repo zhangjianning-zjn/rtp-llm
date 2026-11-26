@@ -546,6 +546,43 @@ class MMEmbeddingCacheEntry:
                 None if deadline is None else max(0.0, deadline - time.monotonic())
             )
             return self._on_read(self, remaining)
+        if self.ready_events:
+            if wait_on_current_stream:
+                for event in self.ready_events:
+                    with cuda_graph_gate.operation():
+                        torch.cuda.current_stream(event.device).wait_event(event)
+            else:
+                # Do not queue waits for unfinished batches onto a shared output
+                # stream. Poll outside the graph gate so capture, cancellation,
+                # and other ready consumers can progress while this caller waits.
+                with torch.profiler.record_function("output.wait_for_gpu_ready"):
+                    while True:
+                        if (
+                            cancellation_event is not None
+                            and cancellation_event.is_set()
+                        ):
+                            raise CancelledError("ViT result wait was cancelled")
+                        with cuda_graph_gate.operation():
+                            with torch.profiler.record_function("output.ready.query"):
+                                complete = all(
+                                    event.query() for event in self.ready_events
+                                )
+                        if complete:
+                            break
+                        remaining = (
+                            None if deadline is None else deadline - time.monotonic()
+                        )
+                        if remaining is not None and remaining <= 0:
+                            raise TimeoutError(
+                                "Waiting for GPU embedding result timed out"
+                            )
+                        delay = 0.001 if remaining is None else min(0.001, remaining)
+                        with torch.profiler.record_function("output.ready.sleep"):
+                            if cancellation_event is None:
+                                time.sleep(delay)
+                            else:
+                                cancellation_event.wait(delay)
+            return self.result
         # Cache-free async entries publish GPU work without synchronizing the
         # scheduler. The consumer waits on the producer's streams before using
         # the result, including when its own current stream is different.

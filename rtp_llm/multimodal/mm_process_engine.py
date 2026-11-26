@@ -28,6 +28,11 @@ from rtp_llm.multimodal.mm_embedding_cache import (
     MMEmbeddingCacheEntry,
     MMHashKeyCache,
     _current_cuda_streams,
+    _record_cuda_events,
+)
+from rtp_llm.multimodal.mm_output_stream import (
+    in_multimodal_result_consumer,
+    multimodal_output_stream,
 )
 from rtp_llm.multimodal.mm_profiler import MMProfiler
 from rtp_llm.multimodal.mm_scheduler import (
@@ -123,7 +128,8 @@ def _feature_hashes_from_result(result: Any) -> List[torch.Tensor]:
     """Build one sidecar hash tensor for every validated embedding tensor."""
     _validate_embedding_result(result)
     embeddings = maybe_tensor_to_list(result[0], ndim_threshold=2)
-    return [get_multimodal_feature_hash(embedding) for embedding in embeddings]
+    with multimodal_output_stream(embeddings):
+        return [get_multimodal_feature_hash(embedding) for embedding in embeddings]
 
 
 def _worker_initializer(
@@ -580,6 +586,7 @@ class MMWorkItem:
         # None distinguishes uncaptured producing streams from CPU-only output.
         self.defer_feature_hashes = defer_feature_hashes
         self.embedding_producer_streams: Optional[List[Any]] = None
+        self.embedding_ready_events: List[Any] = []
 
         if cache_claim is not None:
             if not self.need_check_cache:
@@ -640,6 +647,9 @@ class MMWorkItem:
                 # Capture on the scheduler thread without synchronizing it.
                 # Consumers using the same streams need no extra CUDA events.
                 self.embedding_producer_streams = _current_cuda_streams(result)
+                # Capture this result's completion on its producer thread. A
+                # later wait_stream would also wait for newer queued batches.
+                self.embedding_ready_events = _record_cuda_events(result)
         elif self.feature_hashes is None:
             self.feature_hashes = _feature_hashes_from_result(result)
         if (
@@ -651,6 +661,7 @@ class MMWorkItem:
             return
         if self.defer_feature_hashes:
             self.cache_entry.producer_streams = self.embedding_producer_streams or []
+            self.cache_entry.ready_events = self.embedding_ready_events
         self.embedding_cache.complete(self.cache_key, self.cache_entry, result)
         if (
             self.feature_hashes is not None
@@ -1793,10 +1804,14 @@ class MMProcessEngine:
                 if not hashes_only or feature_hashes is None:
                     raw_result = entry.wait(
                         timeout=max(0.0, deadline - time.monotonic()),
-                        # The hash op synchronizes its stream before returning
-                        # CPU hashes. Queue producer dependencies on that stream
-                        # instead of blocking this CPU thread before the hash.
-                        wait_on_current_stream=feature_hashes is None,
+                        # A pending dependency on the shared output stream can
+                        # otherwise block older, already-ready results behind a
+                        # newer batch. Wait on this CPU consumer first; compute
+                        # submission and ready-output consumers remain independent.
+                        wait_on_current_stream=(
+                            feature_hashes is None
+                            and not in_multimodal_result_consumer()
+                        ),
                         cancellation_event=cancellation_event,
                     )
                 if feature_hashes is None:
@@ -1813,10 +1828,11 @@ class MMProcessEngine:
                         and embedding.ndim > 0
                         and embedding.numel() > 0
                     }
-                    for producer in entry.producer_streams:
-                        if producer.device not in hashed_devices:
+                    dependencies = entry.ready_events or entry.producer_streams
+                    for dependency in dependencies:
+                        if dependency.device not in hashed_devices:
                             with cuda_graph_gate.operation():
-                                producer.synchronize()
+                                dependency.synchronize()
                     self._hash_key_cache.put(
                         cache_key,
                         feature_hashes,
